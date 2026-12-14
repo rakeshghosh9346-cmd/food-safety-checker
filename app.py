@@ -1,126 +1,227 @@
-"""
-Food Safety Checker - AI-powered tool to check if food items
-(meat, fish, egg, vegetables, etc.) are safe to eat from a photo.
-
-Uses Groq API with Qwen vision model (no dataset/training required).
-Free API key, no card needed: https://console.groq.com
-"""
-
 import streamlit as st
-from groq import Groq
+import torch
+import torch.nn as nn
+from torchvision import models, transforms
 from PIL import Image
+import numpy as np
 import io
-import base64
+import os
+import datetime
+import uuid
+from fpdf import FPDF
 
-# ----------------------------
-# CONFIG
-# ----------------------------
-st.set_page_config(page_title="Food Safety Checker", page_icon="🍗", layout="centered")
-
-MODEL_NAME = "qwen/qwen3.6-27b"
-MAX_IMAGE_SIZE = (512, 512)
-
-PROMPT = """
-Look at the food image (meat, fish, egg, vegetable, fruit, etc.) and judge if
-it is safe to eat.
-
-Reply in EXACTLY this short format, nothing else. No thinking, no analysis
-steps, no extra explanation - just the final answer below:
-
-Verdict: Safe / Not Safe / Uncertain
-Why: one short sentence with the main visible reason
-Risk: Low / Medium / High
-
-Keep the whole reply under 5 lines total.
-"""
-
-# ----------------------------
-# SESSION STATE
-# ----------------------------
-if "request_count" not in st.session_state:
-    st.session_state.request_count = 0
-if "cache" not in st.session_state:
-    st.session_state.cache = {}
-
-# ----------------------------
-# API KEY (from Streamlit Secrets)
-# ----------------------------
-api_key = st.secrets.get("GROQ_API_KEY", None)
-
-st.sidebar.title("Settings")
-
-# ----------------------------
-# MAIN UI
-# ----------------------------
-st.title("🍗 Food Safety Checker")
-st.write("Upload a photo of a food item (meat, fish, egg, vegetable, etc.) to check if it looks safe to eat.")
-
-uploaded_file = st.file_uploader("Upload an image", type=["jpg", "jpeg", "png"])
-
-if uploaded_file is not None:
-    image = Image.open(uploaded_file).convert("RGB")
-    st.image(image, caption="Uploaded Image", use_container_width=True)
-
-    if st.button("Check Safety"):
-        if not api_key:
-            st.error("The app is not configured properly. Please contact the app owner.")
-        else:
-            try:
-                resized_image = image.copy()
-                resized_image.thumbnail(MAX_IMAGE_SIZE)
-
-                buf = io.BytesIO()
-                resized_image.save(buf, format="JPEG")
-                img_bytes = buf.getvalue()
-                b64_str = base64.b64encode(img_bytes).decode("utf-8")
-                image_data_url = f"data:image/jpeg;base64,{b64_str}"
-
-                cache_key = hash(img_bytes)
-
-                if cache_key in st.session_state.cache:
-                    result_text = st.session_state.cache[cache_key]
-                    st.info("Showing cached result for this exact image.")
-                else:
-                    with st.spinner("Analyzing image..."):
-                        client = Groq(api_key=api_key)
-
-                        completion = client.chat.completions.create(
-                            model=MODEL_NAME,
-                            messages=[
-                                {
-                                    "role": "user",
-                                    "content": [
-                                        {"type": "text", "text": PROMPT},
-                                        {
-                                            "type": "image_url",
-                                            "image_url": {"url": image_data_url},
-                                        },
-                                    ],
-                                }
-                            ],
-                            temperature=0.3,
-                            max_completion_tokens=300,
-                        )
-
-                        result_text = completion.choices[0].message.content
-                        # Keep only the final answer - cut everything before "Verdict:"
-                        # This removes any hidden reasoning/thinking text some models add
-                        if "Verdict:" in result_text:
-                            result_text = "Verdict:" + result_text.split("Verdict:", 1)[1]
-                        result_text = result_text.replace("</think>", "").replace("<think>", "").strip()
-                        st.session_state.cache[cache_key] = result_text
-                        st.session_state.request_count += 1
-
-                st.subheader("Result")
-                st.markdown(result_text)
-
-            except Exception as e:
-                st.error("Something went wrong while analyzing the image. Please try again.")
-                st.caption(f"Technical details: {e}")
-
-st.markdown("---")
-st.caption(
-    "⚠️ This tool uses a general-purpose AI vision model and is intended as a "
-    "screening aid only. It is not a substitute for professional food safety "
-    "inspection or veterinary advice."
+st.set_page_config(
+    page_title="SafeBite Food Safety Inspector",
+    page_icon="🛡️",
+    layout="wide"
 )
+
+st.set_option("client.toolbarMode", "minimal")
+
+st.markdown("""
+<style>
+:root { --sb-green:#16834A; --sb-dark:#123B2A; --sb-pale:#EAF7EF; }
+#MainMenu, footer, header { display:none !important; }
+[data-testid="stToolbar"], [data-testid="stDecoration"],
+[data-testid="stStatusWidget"], .stDeployButton { display:none !important; }
+.stApp { background:linear-gradient(180deg,#F3FAF5 0%,#FFFFFF 48%); color:#183329; }
+.block-container { max-width:1180px; padding-top:1.5rem; padding-bottom:3rem; }
+[data-testid="stSidebar"] { background:#F0F8F2; border-right:1px solid #DCECE1; }
+h1,h2,h3 { color:#123B2A !important; }
+.sb-hero {
+    background:linear-gradient(120deg,#0F6B3D,#1C9858);
+    padding:2rem 2.2rem;
+    border-radius:22px;
+    color:white;
+    margin-bottom:1.2rem;
+    box-shadow:0 10px 28px #14532d20;
+}
+.sb-hero h1,.sb-hero p,.sb-hero span { color:white !important; }
+.sb-eyebrow { font-size:.76rem; letter-spacing:.14em; font-weight:700; opacity:.85; }
+.sb-card {
+    background:white;
+    border:1px solid #DFECE3;
+    border-radius:18px;
+    padding:1.2rem;
+    min-height:145px;
+    box-shadow:0 5px 18px #154b2e0b;
+}
+.sb-card h3 { margin-top:.3rem; }
+.sb-muted { color:#64786B; font-size:.92rem; }
+div.stButton > button, div.stDownloadButton > button {
+    background:#16834A;
+    color:white;
+    border:0;
+    border-radius:11px;
+    font-weight:700;
+    min-height:2.7rem;
+}
+div.stButton > button:hover, div.stDownloadButton > button:hover {
+    background:#11683B;
+    color:white;
+    border:0;
+}
+[data-testid="stMetric"] {
+    background:white;
+    border:1px solid #DFECE3;
+    padding:1rem;
+    border-radius:15px;
+}
+</style>
+""", unsafe_allow_html=True)
+
+
+FRESHNESS = [
+    "Fit for Consumption (Safe)",
+    "Unfit for Consumption (Spoiled / Risk Detected)"
+]
+
+
+# FOOD DETECTION MODEL
+@st.cache_resource
+def load_food_detector():
+    weights = models.MobileNet_V3_Small_Weights.DEFAULT
+    model = models.mobilenet_v3_small(weights=weights)
+    model.eval()
+    categories = weights.meta["categories"]
+    return model, categories
+
+
+# FOOD QUALITY MODEL
+class MultiTaskFoodModel(nn.Module):
+
+    def __init__(self, num_cuisines=7, num_freshness=2):
+        super().__init__()
+
+        self.backbone = models.mobilenet_v3_small(
+            weights=models.MobileNet_V3_Small_Weights.DEFAULT
+        )
+
+        in_features = self.backbone.classifier[0].in_features
+        self.backbone.classifier = nn.Identity()
+
+        self.cuisine_head = nn.Linear(in_features, num_cuisines)
+        self.freshness_head = nn.Linear(in_features, num_freshness)
+
+    def forward(self, x):
+        features = self.backbone(x)
+
+        return (
+            self.cuisine_head(features),
+            self.freshness_head(features)
+        )
+
+
+@st.cache_resource
+def load_quality_model():
+
+    model = MultiTaskFoodModel()
+    weights_path = "multitask_food_weights.pth"
+
+    if os.path.exists(weights_path):
+        try:
+            state = torch.load(weights_path, map_location="cpu")
+
+            if isinstance(state, dict) and "state_dict" in state:
+                state = state["state_dict"]
+
+            model.load_state_dict(state, strict=False)
+
+        except Exception:
+            pass
+
+    model.eval()
+    return model
+
+
+detector_model, imagenet_classes = load_food_detector()
+quality_model = load_quality_model()
+
+
+# IMAGE TRANSFORMATION
+transform = transforms.Compose([
+    transforms.Resize((224, 224)),
+    transforms.ToTensor(),
+    transforms.Normalize(
+        mean=[0.485, 0.456, 0.406],
+        std=[0.229, 0.224, 0.225]
+    )
+])
+
+
+# FOOD KEYWORDS
+FOOD_KEYWORDS = {
+    "food", "dish", "meal", "soup", "curry", "pizza", "burger",
+    "bread", "fruit", "vegetable", "meat", "poultry", "chicken",
+    "mutton", "fish", "seafood", "rice", "noodle", "pasta",
+    "salad", "banana", "apple", "orange", "lemon", "broccoli",
+    "cauliflower", "cabbage", "carrot", "potato", "mushroom",
+    "egg", "pie", "sandwich", "hotdog", "bagel", "pretzel",
+    "cookie", "cake", "tart", "burrito", "taco", "spaghetti",
+    "potpie", "dough", "guacamole", "consomme", "trifle",
+    "ice cream"
+}
+
+
+def verify_is_food(tensor_img):
+
+    with torch.no_grad():
+        logits = detector_model(tensor_img)
+        probs = torch.softmax(logits, dim=1)[0]
+        top_indices = torch.topk(probs, k=5).indices.tolist()
+
+    for idx in top_indices:
+        label = imagenet_classes[idx].lower().replace("_", " ")
+
+        for kw in FOOD_KEYWORDS:
+            if kw in label:
+                return True, label
+
+    detected_label = (
+        imagenet_classes[top_indices[0]]
+        .lower()
+        .replace("_", " ")
+    )
+
+    return False, detected_label
+
+
+# VISUAL DECAY ANALYSIS
+def analyze_visual_decay(image_pil):
+
+    img_rgb = np.array(
+        image_pil.resize((128, 128))
+    ).astype(np.float32) / 255.0
+
+    r = img_rgb[:, :, 0]
+    g = img_rgb[:, :, 1]
+    b = img_rgb[:, :, 2]
+
+    cmax = np.maximum(np.maximum(r, g), b)
+    cmin = np.minimum(np.minimum(r, g), b)
+
+    delta = cmax - cmin
+    sat = np.where(cmax == 0, 0, delta / (cmax + 1e-6))
+
+    avg_sat = float(np.mean(sat))
+
+    decay_patches = np.sum(
+        (cmax < 0.28) & (sat < 0.25)
+    ) / (128 * 128)
+
+    reasons = []
+    spoilage_score = 0.0
+
+    if decay_patches > 0.06:
+        spoilage_score += 0.55
+        reasons.append(
+            "Concentrated discoloration or dark patches detected."
+        )
+
+    if avg_sat < 0.25:
+        spoilage_score += 0.35
+        reasons.append(
+            "Low color saturation observed in the image."
+        )
+
+    return spoilage_score, reasons
